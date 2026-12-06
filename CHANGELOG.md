@@ -1,5 +1,33 @@
 # Changelog
 
+## v2.1.0 - 2026-12-06
+
+### RaspberripiPhotos.py
+- New RP2040 reset control on the U3 "RST" wire (`RESET_GPIO`, default
+  BCM 27 / pin 13). The Pi pin is a floating input except during a 0.2 s
+  LOW pulse; it is never driven HIGH.
+- New watchdog. While waiting on the pad, if no valid message (correct
+  checksum) arrives from the RP2040 for 10 s, the Pi resets it.
+  - It then allows 20 s for the board to boot.
+  - At most 3 automatic resets in 30 minutes, so a dead board isn't reset
+    forever.
+  - Each reset is logged as `PI_RESET_RP2040` in events.csv.
+  - It never resets while recording, because a reset drops GPIO13, which
+    would look like an abort.
+- New `--reset-rp2040` option: reset the RP2040 once by hand and exit.
+- Settings: `RESET_GPIO`, `AUTO_RESET`, `RP2040_TIMEOUT_S`, `RESET_PULSE_S`,
+  `RESET_BOOT_GRACE_S`, `MAX_AUTO_RESETS`, `AUTO_RESET_WINDOW_S`.
+- Known limitation: the wire is direct, so if the Pi is off while the RP2040
+  is on, the dead Pi pin may hold the RP2040 in reset. Use a transistor for
+  flight, or set `RESET_GPIO = None`.
+
+### Verification
+- Tested on a PC with simulated GPIO pins:
+  - the pulse sequence (float, LOW for 200 ms, float),
+  - every watchdog decision (talking, silent, boot grace, reset limit),
+  - the liveness timer (refreshed only by lines with a good checksum).
+- Not tested on a real Pi 5 yet.
+
 ## v2.0.0 - 2026-12-05
 
 Rewrite of the RP2040 firmware and the Raspberry Pi camera script for the

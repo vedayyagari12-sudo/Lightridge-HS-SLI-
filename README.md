@@ -44,9 +44,20 @@ LSM6DSO32 / BNO085 / LPS28DFW / SHT31 / LTR390 / INA238 / NEO-F10N GNSS
 | D13 OUT | GPIO13 launch line | `LAUNCH_GPIO`, default BCM 17 (pin 11) |
 | GND | GND | GND |
 | 5V | 5 V in from the Pi (through diode U1) | 5V |
-| RST | Feather reset | optional |
+| RST | Feather reset (RP2040 RUN pin) | `RESET_GPIO`, default BCM 27 (pin 13), optional |
 
 The Witty Pi 5 uses only I2C (address 0x51), so these Pi pins are free.
+
+**RP2040 reset from the Pi.** With the RST wire fitted, the Pi script restarts
+the RP2040 if it sends nothing for 10 s while waiting on the pad. It never
+does this while recording. Run `python3 RaspberripiPhotos.py --reset-rp2040`
+to reset it by hand. The Pi pin floats normally and is only pulled LOW for
+0.2 s, so it never fights the Feather.
+
+The wire goes straight from the Pi GPIO to RST. If the Pi is ever off while
+the RP2040 is on, the unpowered Pi pin may hold the RP2040 in reset. That's
+fine for testing; for flight, drive RST through a small NPN transistor or
+N-MOSFET, or set `RESET_GPIO = None` and leave the wire off.
 
 ## RP2040 setup (Arduino IDE)
 

@@ -24,11 +24,19 @@ What it does
   the SD-card log and the photos use the same clock.
 * Low battery (INA238 alert on the RP2040): logged and stamped into the photos,
   recording continues.
+* RP2040 watchdog: if no valid message arrives for RP2040_TIMEOUT_S while
+  waiting on the pad, the Pi pulls the RP2040 RST line LOW to restart it
+  (at most MAX_AUTO_RESETS times in AUTO_RESET_WINDOW_S). It never resets
+  while recording. "--reset-rp2040" resets it once by hand.
+  Note: the RST wire goes straight to a Pi GPIO, so with the Pi switched off
+  the dead Pi pin may hold the RP2040 in reset. Fine for testing; for flight,
+  use a transistor or leave RESET_GPIO = None.
 
 Wiring (Pi 40-pin header <-> RP2040 board screw terminal U3)
     Pi GPIO15 / RXD (pin 10)  <- U3 "TX>PI"   (RP2040 GPIO24)
     Pi GPIO14 / TXD (pin 8)   -> U3 "RX<PI"   (RP2040 GPIO25)
     Pi LAUNCH_GPIO            <- U3 "D13 OUT" (RP2040 GPIO13)   default BCM 17 = pin 11
+    Pi RESET_GPIO             -> U3 "RST"     (Feather reset)            default BCM 27 = pin 13
     Pi GND                    -- U3 "GND"
   The Witty Pi 5 uses only I2C (address 0x51), so GPIO14/15/17 are free.
 
@@ -69,9 +77,9 @@ try:
 except ImportError:          # Clock check is skipped if smbus2 is missing.
     SMBus = None
 try:
-    from gpiozero import DigitalInputDevice
-except ImportError:          # Launch then relies on the UART message only.
-    DigitalInputDevice = None
+    from gpiozero import DigitalInputDevice, DigitalOutputDevice, InputDevice
+except ImportError:          # Launch then relies on the UART message only; no RP2040 reset.
+    DigitalInputDevice = DigitalOutputDevice = InputDevice = None
 
 # --------------------------------------------------------------------------- settings
 STORAGE_GLOB = "/media/*/*"          # External SSD mount point(s); first one found is used.
@@ -79,6 +87,17 @@ FALLBACK_DIR = os.path.expanduser("~/captures")
 SERIAL_PORT = "/dev/ttyAMA0"         # GPIO14/15 UART on a Pi 5 (after dtparam=uart0=on).
 PI_BAUD = 460800                     # Must match PI_BAUD in RP240SensorRead.ino.
 LAUNCH_GPIO = 17                     # BCM number of the pin wired to RP2040 GPIO13.
+
+# RP2040 reset (U3 "RST" screw -> this Pi pin). The pin is left as a
+# high-impedance input and only driven LOW for RESET_PULSE_S to reset the
+# Feather. Set RESET_GPIO = None if the wire is not fitted.
+RESET_GPIO = 27                      # BCM 27 = physical pin 13.
+AUTO_RESET = True                    # Reset the RP2040 if it goes silent while waiting on the pad.
+RP2040_TIMEOUT_S = 10                # No valid message for this long = not responding (it sends every 0.5 s).
+RESET_PULSE_S = 0.2                  # How long RST is held LOW.
+RESET_BOOT_GRACE_S = 20              # After a reset, give it this long to boot before judging again.
+MAX_AUTO_RESETS = 3                  # At most this many automatic resets ...
+AUTO_RESET_WINDOW_S = 1800           # ... in this many seconds (stops a reset loop if it is truly dead).
 
 RESOLUTION = (3840, 2160)            # 4K.
 CAPTURE_HZ = 3.0                     # Photos per second while recording.
@@ -253,6 +272,7 @@ class Rp2040Link(threading.Thread):
         self.abort_seen = threading.Event()
         self.low_batt = False
         self.bad_lines = 0
+        self.last_valid_rx = time.monotonic()   # Any line with a good checksum; starts as "now" (grace at start).
         self.stop_flag = threading.Event()
         self.sensors_csv = CsvLog(os.path.join(outdir, "sensors.csv"),
                                   ["piUnifiedMs"] + D_FIELDS)
@@ -297,6 +317,7 @@ class Rp2040Link(threading.Thread):
         except ValueError:
             self.bad_lines += 1
             return
+        self.last_valid_rx = time.monotonic()     # The RP2040 is alive.
         parts = body.split(",")
         if parts[0] == "D" and len(parts) == 1 + len(D_FIELDS):
             data = {}
@@ -333,6 +354,16 @@ class Rp2040Link(threading.Thread):
                 self.abort_seen.set()
             elif name == "LANDED":
                 self.landed_seen.set()
+
+    def seconds_silent(self):
+        return time.monotonic() - self.last_valid_rx
+
+    def log_pi_event(self, name, detail):
+        """Record something the Pi did (e.g. a reset) in events.csv."""
+        now = self.clock.now_ms()
+        with self.lock:
+            self.events.append((now, name, detail))
+        self.events_csv.write([now, "", "", name, detail], flush=True)
 
     def snapshot(self):
         with self.lock:
@@ -422,6 +453,51 @@ def build_exif(cam_md, unified_ms, frame_no, data, age_ms, events, clock, camera
 
 
 # --------------------------------------------------------------------------- recorder
+class Rp2040Reset:
+    """Drives the RP2040 RST line like an open-drain output.
+
+    Normally the Pi pin is a floating input, so the Feather's own pull-up
+    keeps the RP2040 running. pulse() drives it LOW briefly, then floats it
+    again; the Pi never drives the line HIGH.
+    """
+
+    def __init__(self, pin):
+        self.pin = pin
+        self.dev = InputDevice(pin, pull_up=None, active_state=True)   # High impedance.
+        self.recent = []                  # time.monotonic() of automatic resets.
+        self.last_reset = None
+
+    def pulse(self, seconds=RESET_PULSE_S):
+        self.dev.close()
+        out = DigitalOutputDevice(self.pin, initial_value=False)    # Drive LOW = reset.
+        try:
+            time.sleep(seconds)
+        finally:
+            out.close()
+            self.dev = InputDevice(self.pin, pull_up=None, active_state=True)  # Let go.
+        self.last_reset = time.monotonic()
+
+    def auto_reset_allowed(self):
+        now = time.monotonic()
+        self.recent = [t for t in self.recent if now - t < AUTO_RESET_WINDOW_S]
+        return len(self.recent) < MAX_AUTO_RESETS
+
+    def in_boot_grace(self):
+        return self.last_reset is not None and time.monotonic() - self.last_reset < RESET_BOOT_GRACE_S
+
+    def close(self):
+        self.dev.close()
+
+
+def rp2040_needs_reset(link, resetter):
+    """True when the RP2040 has been silent too long and an automatic reset is allowed."""
+    if link is None or resetter is None or not AUTO_RESET:
+        return False
+    if resetter.in_boot_grace():
+        return False
+    return link.seconds_silent() >= RP2040_TIMEOUT_S and resetter.auto_reset_allowed()
+
+
 class Recorder:
     def __init__(self, picam2, link, clock, outdir):
         self.picam2 = picam2
@@ -501,7 +577,19 @@ def main():
                         help="start recording immediately for SECONDS (bench test)")
     parser.add_argument("--no-link", action="store_true",
                         help="run without the RP2040 UART (camera test only)")
+    parser.add_argument("--reset-rp2040", action="store_true",
+                        help="pulse the RP2040 reset line once and exit")
     args = parser.parse_args()
+
+    if args.reset_rp2040:                     # Manual reset, then exit.
+        if RESET_GPIO is None or InputDevice is None:
+            print("[reset] RESET_GPIO is not set (or gpiozero is missing); nothing done.")
+            return
+        r = Rp2040Reset(RESET_GPIO)
+        r.pulse()
+        r.close()
+        print(f"[reset] RP2040 reset: GPIO{RESET_GPIO} held LOW for {RESET_PULSE_S} s.")
+        return
 
     clock = UnifiedClock()
     clock.sync_from_wittypi()
@@ -521,6 +609,10 @@ def main():
     if DigitalInputDevice is not None:
         # RP2040 GPIO13 drives this pin; the pull-down keeps it low if the wire is off.
         launch_pin = DigitalInputDevice(LAUNCH_GPIO, pull_up=False)
+
+    resetter = None
+    if RESET_GPIO is not None and InputDevice is not None and link is not None:
+        resetter = Rp2040Reset(RESET_GPIO)
 
     picam2 = setup_camera()
     recorder = Recorder(picam2, link, clock, outdir)
@@ -555,6 +647,17 @@ def main():
                     print(f"[main] LAUNCH ({how}) - recording at {CAPTURE_HZ} Hz")
                     if link:
                         link.send("R,1")
+                elif rp2040_needs_reset(link, resetter):
+                    # Waiting on the pad only: never reset during recording, because
+                    # a reset drops GPIO13 and would look like an abort.
+                    silent = link.seconds_silent()
+                    print(f"[watchdog] RP2040 silent for {silent:.0f} s - pulling RST low")
+                    resetter.recent.append(time.monotonic())
+                    resetter.pulse()
+                    link.log_pi_event("PI_RESET_RP2040", f"silent {silent:.0f}s")
+                    if not resetter.auto_reset_allowed():
+                        print(f"[watchdog] {MAX_AUTO_RESETS} resets in {AUTO_RESET_WINDOW_S // 60} min - "
+                              "no more automatic resets; check the RP2040 board.")
                 elif now >= next_status:
                     next_status = now + STATUS_S
                     data, age, _ = link.snapshot() if link else (None, None, [])
@@ -620,6 +723,8 @@ def main():
             link.close()
         if launch_pin is not None:
             launch_pin.close()
+        if resetter is not None:
+            resetter.close()
         print("[main] Camera released, files closed.")
 
 
