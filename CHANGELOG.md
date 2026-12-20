@@ -1,5 +1,31 @@
 # Changelog
 
+## v2.2.0 - 2026-12-20
+
+### RaspberripiPhotos.py
+- The RP2040 reset now goes through an NPN transistor on the screw-terminal
+  HAT:
+  - collector to U3 "RST",
+  - emitter to GND,
+  - base to GPIO27 through 10 kΩ.
+
+  The Pi holds the pin LOW and drives it HIGH for the 0.2 s reset pulse
+  (`RESET_VIA_TRANSISTOR = True`, the default).
+- Why: with RST wired straight to the Pi, a switched-off or failed Pi could
+  hold the RP2040 in reset through its GPIO protection diodes. The RP2040
+  would then stop logging on its backup battery, which is exactly the failure
+  the backup battery exists to cover. GPIO27 boots with a pull-down, so the
+  transistor also stays off while the Pi boots.
+- The direct-wire behaviour is kept as a bench option
+  (`RESET_VIA_TRANSISTOR = False`).
+
+### Verification
+- Tested on a PC with simulated GPIO pins:
+  - transistor mode: LOW idle, HIGH for 200 ms, back to LOW,
+  - direct mode: float, LOW pulse, float, never HIGH,
+  - the watchdog decisions and the full message/EXIF/RTC suite.
+- Not tested on a real Pi 5 and transistor yet.
+
 ## v2.1.0 - 2026-12-06
 
 ### RaspberripiPhotos.py

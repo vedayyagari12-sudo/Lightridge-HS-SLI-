@@ -25,18 +25,18 @@ What it does
 * Low battery (INA238 alert on the RP2040): logged and stamped into the photos,
   recording continues.
 * RP2040 watchdog: if no valid message arrives for RP2040_TIMEOUT_S while
-  waiting on the pad, the Pi pulls the RP2040 RST line LOW to restart it
-  (at most MAX_AUTO_RESETS times in AUTO_RESET_WINDOW_S). It never resets
-  while recording. "--reset-rp2040" resets it once by hand.
-  Note: the RST wire goes straight to a Pi GPIO, so with the Pi switched off
-  the dead Pi pin may hold the RP2040 in reset. Fine for testing; for flight,
-  use a transistor or leave RESET_GPIO = None.
+  waiting on the pad, the Pi resets the RP2040 through an NPN transistor on
+  its RST line (at most MAX_AUTO_RESETS times in AUTO_RESET_WINDOW_S). It
+  never resets while recording. "--reset-rp2040" resets it once by hand.
+  The transistor means a switched-off or failed Pi can never hold the RP2040
+  in reset, so its backup battery keeps the sensor log running.
 
 Wiring (Pi 40-pin header <-> RP2040 board screw terminal U3)
     Pi GPIO15 / RXD (pin 10)  <- U3 "TX>PI"   (RP2040 GPIO24)
     Pi GPIO14 / TXD (pin 8)   -> U3 "RX<PI"   (RP2040 GPIO25)
     Pi LAUNCH_GPIO            <- U3 "D13 OUT" (RP2040 GPIO13)   default BCM 17 = pin 11
-    Pi RESET_GPIO             -> U3 "RST"     (Feather reset)            default BCM 27 = pin 13
+    Pi RESET_GPIO -> 10 kOhm -> NPN base; NPN collector -> U3 "RST"; emitter -> GND
+                                              (Feather reset)            default BCM 27 = pin 13
     Pi GND                    -- U3 "GND"
   The Witty Pi 5 uses only I2C (address 0x51), so GPIO14/15/17 are free.
 
@@ -88,13 +88,17 @@ SERIAL_PORT = "/dev/ttyAMA0"         # GPIO14/15 UART on a Pi 5 (after dtparam=u
 PI_BAUD = 460800                     # Must match PI_BAUD in RP240SensorRead.ino.
 LAUNCH_GPIO = 17                     # BCM number of the pin wired to RP2040 GPIO13.
 
-# RP2040 reset (U3 "RST" screw -> this Pi pin). The pin is left as a
-# high-impedance input and only driven LOW for RESET_PULSE_S to reset the
-# Feather. Set RESET_GPIO = None if the wire is not fitted.
-RESET_GPIO = 27                      # BCM 27 = physical pin 13.
+# RP2040 reset. Flight wiring: an NPN transistor (2N2222 or similar) on the
+# screw-terminal HAT - collector to U3 "RST", emitter to GND, base to
+# RESET_GPIO through a 10 kOhm resistor. The pin is held LOW and driven HIGH
+# for RESET_PULSE_S to reset the Feather. A switched-off or booting Pi leaves
+# the transistor off, so it can never hold the RP2040 in reset.
+# Set RESET_GPIO = None if the circuit is not fitted.
+RESET_GPIO = 27                      # BCM 27 = physical pin 13 (boots with a pull-down = transistor off).
+RESET_VIA_TRANSISTOR = True          # False only for a bench test with RST wired straight to the Pi pin.
 AUTO_RESET = True                    # Reset the RP2040 if it goes silent while waiting on the pad.
 RP2040_TIMEOUT_S = 10                # No valid message for this long = not responding (it sends every 0.5 s).
-RESET_PULSE_S = 0.2                  # How long RST is held LOW.
+RESET_PULSE_S = 0.2                  # How long the RP2040 is held in reset.
 RESET_BOOT_GRACE_S = 20              # After a reset, give it this long to boot before judging again.
 MAX_AUTO_RESETS = 3                  # At most this many automatic resets ...
 AUTO_RESET_WINDOW_S = 1800           # ... in this many seconds (stops a reset loop if it is truly dead).
@@ -454,27 +458,41 @@ def build_exif(cam_md, unified_ms, frame_no, data, age_ms, events, clock, camera
 
 # --------------------------------------------------------------------------- recorder
 class Rp2040Reset:
-    """Drives the RP2040 RST line like an open-drain output.
+    """Resets the RP2040 through its RST line.
 
-    Normally the Pi pin is a floating input, so the Feather's own pull-up
-    keeps the RP2040 running. pulse() drives it LOW briefly, then floats it
-    again; the Pi never drives the line HIGH.
+    Transistor wiring (RESET_VIA_TRANSISTOR = True, the flight setup): the Pi
+    pin drives the base of an NPN transistor whose collector is on RST. The pin
+    is held LOW (transistor off, RP2040 runs) and driven HIGH only for the
+    reset pulse. A switched-off or booting Pi leaves the transistor off.
+
+    Direct wiring (RESET_VIA_TRANSISTOR = False, bench only): the Pi pin is a
+    floating input and is driven LOW for the pulse; it is never driven HIGH.
     """
 
     def __init__(self, pin):
         self.pin = pin
-        self.dev = InputDevice(pin, pull_up=None, active_state=True)   # High impedance.
+        if RESET_VIA_TRANSISTOR:
+            self.dev = DigitalOutputDevice(pin, initial_value=False)   # LOW = transistor off.
+        else:
+            self.dev = InputDevice(pin, pull_up=None, active_state=True)   # High impedance.
         self.recent = []                  # time.monotonic() of automatic resets.
         self.last_reset = None
 
     def pulse(self, seconds=RESET_PULSE_S):
-        self.dev.close()
-        out = DigitalOutputDevice(self.pin, initial_value=False)    # Drive LOW = reset.
-        try:
-            time.sleep(seconds)
-        finally:
-            out.close()
-            self.dev = InputDevice(self.pin, pull_up=None, active_state=True)  # Let go.
+        if RESET_VIA_TRANSISTOR:
+            self.dev.on()                 # Base HIGH -> transistor pulls RST LOW = reset.
+            try:
+                time.sleep(seconds)
+            finally:
+                self.dev.off()            # Transistor off -> RP2040 restarts.
+        else:
+            self.dev.close()
+            out = DigitalOutputDevice(self.pin, initial_value=False)    # Drive LOW = reset.
+            try:
+                time.sleep(seconds)
+            finally:
+                out.close()
+                self.dev = InputDevice(self.pin, pull_up=None, active_state=True)  # Let go.
         self.last_reset = time.monotonic()
 
     def auto_reset_allowed(self):
@@ -486,6 +504,8 @@ class Rp2040Reset:
         return self.last_reset is not None and time.monotonic() - self.last_reset < RESET_BOOT_GRACE_S
 
     def close(self):
+        if RESET_VIA_TRANSISTOR:
+            self.dev.off()
         self.dev.close()
 
 
@@ -588,7 +608,8 @@ def main():
         r = Rp2040Reset(RESET_GPIO)
         r.pulse()
         r.close()
-        print(f"[reset] RP2040 reset: GPIO{RESET_GPIO} held LOW for {RESET_PULSE_S} s.")
+        how = "HIGH (transistor)" if RESET_VIA_TRANSISTOR else "LOW (direct wire)"
+        print(f"[reset] RP2040 reset: GPIO{RESET_GPIO} driven {how} for {RESET_PULSE_S} s.")
         return
 
     clock = UnifiedClock()

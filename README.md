@@ -44,20 +44,30 @@ LSM6DSO32 / BNO085 / LPS28DFW / SHT31 / LTR390 / INA238 / NEO-F10N GNSS
 | D13 OUT | GPIO13 launch line | `LAUNCH_GPIO`, default BCM 17 (pin 11) |
 | GND | GND | GND |
 | 5V | 5 V in from the Pi (through diode U1) | 5V |
-| RST | Feather reset (RP2040 RUN pin) | `RESET_GPIO`, default BCM 27 (pin 13), optional |
+| RST | Feather reset (RP2040 RUN pin) | Collector of an NPN transistor driven by `RESET_GPIO`, default BCM 27 (pin 13); see below |
 
 The Witty Pi 5 uses only I2C (address 0x51), so these Pi pins are free.
 
-**RP2040 reset from the Pi.** With the RST wire fitted, the Pi script restarts
-the RP2040 if it sends nothing for 10 s while waiting on the pad. It never
-does this while recording. Run `python3 RaspberripiPhotos.py --reset-rp2040`
-to reset it by hand. The Pi pin floats normally and is only pulled LOW for
-0.2 s, so it never fights the Feather.
+**RP2040 reset from the Pi.** The Pi script restarts the RP2040 if it sends
+nothing for 10 s while waiting on the pad. It never does this while
+recording. Run `python3 RaspberripiPhotos.py --reset-rp2040` to reset it by
+hand.
 
-The wire goes straight from the Pi GPIO to RST. If the Pi is ever off while
-the RP2040 is on, the unpowered Pi pin may hold the RP2040 in reset. That's
-fine for testing; for flight, drive RST through a small NPN transistor or
-N-MOSFET, or set `RESET_GPIO = None` and leave the wire off.
+The reset goes through an NPN transistor (2N2222 or similar) mounted on the
+screw-terminal HAT:
+
+| Transistor pin | Connects to |
+|---|---|
+| Collector | U3 "RST" |
+| Emitter | GND |
+| Base | Pi GPIO27 (pin 13), through a 10 kΩ resistor |
+
+The Pi holds the pin LOW (transistor off) and drives it HIGH for 0.2 s to
+reset. A Pi that is switched off, booting or failed leaves the transistor
+off, so it can never hold the RP2040 in reset. The RP2040 can therefore keep
+logging on its backup battery. Set `RESET_GPIO = None` if the circuit is not
+fitted. `RESET_VIA_TRANSISTOR = False` is only for a bench test with RST
+wired straight to the Pi pin.
 
 ## RP2040 setup (Arduino IDE)
 
